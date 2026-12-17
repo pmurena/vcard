@@ -39,7 +39,7 @@ dir      = "kiwi"
 basename = "patrick_murena"          # -> kiwi/patrick_murena.vcf and kiwi/patrick_murena_qr.svg
 
 [qr]
-size_mm        = 100                 # physical size of the SVG
+size_mm        = 300                 # physical size of the SVG
 logo_style     = "block"             # "block" = black square, lettering knocked out
                                      # "text"  = black lettering on white (less burn)
 logo_modules   = 9                   # logo width in QR modules (odd number)
