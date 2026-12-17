@@ -4,7 +4,8 @@
 Usage:   python build_card.py [config.toml]
 
 Needs Python 3.11+ and:   pip install segno pillow potracer numpy
-Optional self-check:      pip install cairosvg opencv-python-headless
+Recommended (face-aware photo crop + QR self-check):
+                          pip install opencv-python-headless cairosvg
 """
 from __future__ import annotations
 
@@ -17,13 +18,21 @@ from pathlib import Path
 import numpy as np
 import potrace
 import segno
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, ImageStat
 
 
 # ---------------------------------------------------------------- helpers
 def resolve(base: Path, p: str) -> Path:
     q = Path(p)
     return q if q.is_absolute() else base / q
+
+
+def need_file(base: Path, p: str, key: str) -> Path:
+    """Resolve a config path and stop with a clear message if it does not exist."""
+    path = resolve(base, p)
+    if not path.is_file():
+        sys.exit(f"Config key '{key}' points to a file that does not exist: {path}")
+    return path
 
 
 def esc(v: str) -> str:
@@ -50,23 +59,114 @@ def fold(line: str, max_octets: int = 75) -> str:
     return "\r\n ".join(parts)
 
 
-# ---------------------------------------------------------------- vCard
+# ---------------------------------------------------------------- photo
+def face_square(im: Image.Image, scale: float, down: float):
+    """Return a square crop box (l, t, r, b) around the largest face, or None.
+
+    scale: square side as a multiple of the face width (bigger = more shoulders).
+    down:  shift of the square centre below the face centre, in face heights.
+    Needs opencv; returns None if it is missing or no face is found.
+    """
+    try:
+        import cv2
+    except ImportError:
+        return None
+    xml = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
+    if not xml.is_file():
+        return None
+    cascade = cv2.CascadeClassifier(str(xml))
+    if cascade.empty():
+        return None
+    gray = cv2.cvtColor(np.asarray(im), cv2.COLOR_RGB2GRAY)
+    m = min(im.size)
+    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5,
+                                     minSize=(m // 12, m // 12))
+    if len(faces) == 0:
+        return None
+    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+    side = min(int(round(w * scale)), im.width, im.height)
+    cx, cy = x + w / 2, y + h / 2 + h * down
+    left = int(round(min(max(cx - side / 2, 0), im.width - side)))
+    top = int(round(min(max(cy - side / 2, 0), im.height - side)))
+    return left, top, left + side, top + side
+
+
+def subject_square(im: Image.Image, margin: float = 0.08):
+    """Square crop box around the subject when the background is a plain colour.
+
+    Works without opencv (e.g. cut-out portraits, studio backdrops). Returns None
+    for busy backgrounds, where the subject cannot be told apart from the scene.
+    """
+    a = np.asarray(im).astype(int)
+    h, w = a.shape[:2]
+    k = max(4, min(h, w) // 50)
+    corners = np.concatenate([a[:k, :k].reshape(-1, 3), a[:k, -k:].reshape(-1, 3),
+                              a[-k:, :k].reshape(-1, 3), a[-k:, -k:].reshape(-1, 3)])
+    if corners.std(axis=0).max() > 12:
+        return None  # background is not uniform
+    diff = np.abs(a - np.median(corners, axis=0)).sum(axis=2) > 60
+    cols = np.where(diff.sum(axis=0) >= 3)[0]
+    rows = np.where(diff.sum(axis=1) >= 3)[0]
+    if len(cols) == 0 or len(rows) == 0:
+        return None
+    l, r, t, b = cols[0], cols[-1] + 1, rows[0], rows[-1] + 1
+    if (r - l) > 0.9 * w and (b - t) > 0.9 * h:
+        return None  # subject fills the frame, nothing to crop away
+    side = int(min(max(r - l, b - t) * (1 + 2 * margin), w, h))
+    left = int(round(min(max((l + r) / 2 - side / 2, 0), w - side)))
+    top = int(round(min(max(t - margin * side, 0), h - side)))
+    return left, top, left + side, top + side
+
+
 def make_photo_b64(path: Path, ph: dict) -> str:
+    """Crop (auto or manual), resize to a square JPEG and return it as base64.
+
+    photo.crop = "auto" (default)  -> 1) around the face (opencv), else 2) around
+                                      the subject on a plain background, else
+                                      3) centred crop using photo.focus
+    photo.crop = [l, t, r, b]       -> manual pixel box (checked against the image)
+    """
     size = int(ph.get("size", 300))
     with Image.open(path) as im:
         im = ImageOps.exif_transpose(im).convert("RGBA")
         bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
         im = Image.alpha_composite(bg, im).convert("RGB")
-    if ph.get("crop"):
-        im = im.crop(tuple(ph["crop"]))
+
+    box = None
+    crop = ph.get("crop", "auto")
+    if isinstance(crop, (list, tuple)):
+        l, t, r, b = crop
+        if 0 <= l < r <= im.width and 0 <= t < b <= im.height:
+            box = (l, t, r, b)
+        else:
+            print(f"WARNING: photo.crop {list(crop)} is outside the image "
+                  f"({im.width}x{im.height}); using automatic crop instead.")
+    if box is None:
+        box = face_square(im, float(ph.get("face_scale", 2.8)),
+                          float(ph.get("face_down", 0.35)))
+        if box is None:
+            box = subject_square(im)
+        if box is None:
+            print("Photo: no face or plain-background subject found; using a centred "
+                  "crop. Set photo.crop = [l, t, r, b] or tune photo.focus.")
+    if box is not None:
+        im = im.crop(box)
+
+    # Square crop -> plain resize; otherwise cover-fit around the focus point.
     im = ImageOps.fit(im, (size, size), Image.Resampling.LANCZOS,
-                      centering=tuple(ph.get("focus", [0.5, 0.5])))
+                      centering=tuple(ph.get("focus", [0.5, 0.3])))
+
+    if ImageStat.Stat(im.convert("L")).mean[0] < 8:
+        print("WARNING: the processed photo is almost completely black. "
+              "Check photo.path and photo.crop.")
+
     buf = BytesIO()
     im.save(buf, "JPEG", quality=int(ph.get("quality", 85)),
             optimize=True, progressive=False)
     return base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+# ---------------------------------------------------------------- vCard
 def build_vcard(cfg: dict, base: Path) -> bytes:
     p, c = cfg["person"], cfg["company"]
     first, last = p["first_name"], p["last_name"]
@@ -91,8 +191,8 @@ def build_vcard(cfg: dict, base: Path) -> bytes:
     if p.get("linkedin"):
         L += [f"item1.URL:{p['linkedin']}", "item1.X-ABLabel:LinkedIn"]
     if cfg.get("photo", {}).get("path"):
-        b64 = make_photo_b64(resolve(base, cfg["photo"]["path"]), cfg["photo"])
-        L.append(f"PHOTO;ENCODING=b;TYPE=JPEG:{b64}")
+        photo = need_file(base, cfg["photo"]["path"], "photo.path")
+        L.append(f"PHOTO;ENCODING=b;TYPE=JPEG:{make_photo_b64(photo, cfg['photo'])}")
     L.append("END:VCARD")
     return ("\r\n".join(fold(x) for x in L) + "\r\n").encode("utf-8")
 
@@ -158,8 +258,8 @@ def build_qr_svg(cfg: dict, base: Path, url: str) -> str:
                    for y in range(n) for x in range(n)
                    if m[y][x] and not (lo <= x < hi and lo <= y < hi))
 
-    d, w, h = trace_logo(resolve(base, cfg["company"]["logo"]),
-                         q.get("logo_style", "block"),
+    logo = need_file(base, cfg["company"]["logo"], "company.logo")
+    d, w, h = trace_logo(logo, q.get("logo_style", "block"),
                          int(q.get("logo_threshold", 200)))
     s = logo_m / max(w, h)
     tx = c0 + border + (logo_m - w * s) / 2
@@ -195,6 +295,8 @@ def verify(svg_path: Path, url: str) -> None:
 # ---------------------------------------------------------------- main
 def main() -> None:
     cfg_path = Path(sys.argv[1] if len(sys.argv) > 1 else "config.toml").resolve()
+    if not cfg_path.is_file():
+        sys.exit(f"Config file not found: {cfg_path}")
     with open(cfg_path, "rb") as fh:
         cfg = tomllib.load(fh)
     base = cfg_path.parent

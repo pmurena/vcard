@@ -22,8 +22,11 @@ logo    = "kiwi/kiwi_Logo_Green.webp"     # light lettering on a solid-colour sq
 
 [photo]                              # optional: remove the whole section for no photo
 path    = "kiwi/patrick_murena_in_s.jpeg"
-crop    = [245, 170, 785, 710]       # optional pixel box: left, top, right, bottom
-focus   = [0.5, 0.5]                 # used only if the (cropped) photo is not square
+crop    = "auto"                     # "auto" = find the face / subject; or a manual pixel
+                                     # box [left, top, right, bottom], e.g. [245, 170, 785, 710]
+face_scale = 2.8                     # auto: crop size as a multiple of the face width
+face_down  = 0.35                    # auto: shift towards the shoulders (0 = centred on face)
+focus   = [0.5, 0.3]                 # fallback centre point if nothing is detected
 size    = 300                        # output size in px (square)
 quality = 85                         # JPEG quality
 
@@ -33,13 +36,13 @@ base_url = "https://pmurena.github.io/vcard/kiwi/"
 
 [output]
 dir      = "kiwi"
-basename = "patrick_murena"          # -> out/patrick_murena.vcf and out/patrick_murena_qr.svg
+basename = "patrick_murena"          # -> kiwi/patrick_murena.vcf and kiwi/patrick_murena_qr.svg
 
 [qr]
-size_mm       = 100                  # physical size of the SVG
-logo_style    = "block"              # "block" = black square, lettering knocked out
+size_mm        = 100                 # physical size of the SVG
+logo_style     = "block"             # "block" = black square, lettering knocked out
                                      # "text"  = black lettering on white (less burn)
-logo_modules  = 9                    # logo width in QR modules (odd number)
-logo_padding  = 1                    # empty ring around the logo, in modules
-quiet_zone    = 4                    # white border, in modules
+logo_modules   = 9                   # logo width in QR modules (odd number)
+logo_padding   = 1                   # empty ring around the logo, in modules
+quiet_zone     = 4                   # white border, in modules
 logo_threshold = 200                 # 0-255, pixels brighter than this count as lettering
